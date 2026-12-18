@@ -1,4 +1,5 @@
 import { bus, type NewJobEvent } from "@/lib/events";
+import { BUILD_ID as buildId } from "@/lib/buildId";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -30,6 +31,7 @@ export async function GET(req: Request) {
 
       bus.on("job", onJob);
       send(`retry: 3000\n\n`);
+      send(`event: hello\ndata: ${JSON.stringify({ buildId })}\n\n`);
       req.signal.addEventListener("abort", cleanup);
     },
     cancel() {

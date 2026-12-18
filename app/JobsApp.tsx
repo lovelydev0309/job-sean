@@ -3,8 +3,10 @@
 import { useEffect, useMemo, useRef, useState, useTransition } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import type { Job } from "@/lib/db";
-import { saveJob, removeJob, toggleChecked, markAllChecked } from "./actions";
+import { api } from "@/lib/api";
+import NotifyBar from "./NotifyBar";
 import { useNewJobNotifications } from "./useNewJobNotifications";
+import { isStaleBuildError, reloadForNewVersion } from "@/lib/staleBuild";
 
 type FormState = {
   jobLink: string;
@@ -50,20 +52,49 @@ function dayLabel(key: string) {
 
 type View = { kind: "add" } | { kind: "all" } | { kind: "day"; key: string };
 
-export default function JobsApp({ jobs }: { jobs: Job[] }) {
+export default function JobsApp({ jobs, buildId }: { jobs: Job[]; buildId: string }) {
   const router = useRouter();
   const params = useSearchParams();
   const [mounted, setMounted] = useState(false);
   useEffect(() => setMounted(true), []);
 
   const [form, setForm] = useState<FormState>(EMPTY);
+  const formRef = useRef<FormState>(EMPTY);
+  useEffect(() => {
+    formRef.current = form;
+  });
   const [editingId, setEditingId] = useState<number | null>(null);
   const [errors, setErrors] = useState<string[]>([]);
   const [query, setQuery] = useState("");
   const [onlyUnchecked, setOnlyUnchecked] = useState(false);
   const [pending, startTransition] = useTransition();
+  const [actionError, setActionError] = useState<string | null>(null);
+
+  // Run a change (save/check/delete) without letting a failure crash the page; refresh the list after.
+  function run(task: () => Promise<void>) {
+    setActionError(null);
+    startTransition(async () => {
+      try {
+        await task();
+        router.refresh();
+      } catch (err) {
+        console.error(err);
+        if (isStaleBuildError(err) && reloadForNewVersion()) return;
+        const detail = err instanceof Error ? err.message : String(err);
+        setActionError(
+          /fetch|network|load failed/i.test(detail)
+            ? `Your browser couldn't send this to the server (${detail}). Your form is kept. If the server is running, something on this computer (a browser extension, antivirus web protection or VPN) may be blocking it — try another browser or a private/incognito window.`
+            : `Something went wrong: ${detail}`
+        );
+      }
+    });
+  }
   const topRef = useRef<HTMLDivElement>(null);
-  const { tabId, permission, canNotify, enable, toasts, dismiss } = useNewJobNotifications(() => router.refresh());
+  const { tabId, permission, canNotify, enable, toasts, dismiss, online, newVersion, pushEndpoint, pushError, connectPush } = useNewJobNotifications(
+    () => router.refresh(),
+    buildId,
+    () => formRef.current !== EMPTY // someone is typing in the form
+  );
 
   // ---------- current view from the URL ----------
   const todayKey = mounted ? dayKey(new Date()) : "";
@@ -145,9 +176,9 @@ export default function JobsApp({ jobs }: { jobs: Job[] }) {
   function onSubmit(e: React.FormEvent) {
     e.preventDefault();
     const wasEditing = editingId != null;
-    startTransition(async () => {
-      const res = await saveJob(editingId, form, tabId);
-      if (!res.ok) return setErrors(res.errors);
+    run(async () => {
+      const res = wasEditing ? await api("PUT", `/api/jobs/${editingId}`, { job: form }) : await api("POST", "/api/jobs", { job: form, tabId, pushEndpoint });
+      if (!res.ok) return setErrors(res.errors ?? ["Couldn't save."]);
       reset();
       go(wasEditing ? { kind: "all" } : { kind: "day", key: dayKey(new Date()) });
     });
@@ -155,8 +186,8 @@ export default function JobsApp({ jobs }: { jobs: Job[] }) {
 
   function onDelete(job: Job) {
     if (!confirm(`Delete "${job.jobTitle || job.jobLink}"?`)) return;
-    startTransition(async () => {
-      await removeJob(job.id);
+    run(async () => {
+      await api("DELETE", `/api/jobs/${job.id}`);
       if (editingId === job.id) reset();
     });
   }
@@ -208,22 +239,38 @@ export default function JobsApp({ jobs }: { jobs: Job[] }) {
 
       {/* ================= content ================= */}
       <div className="content" ref={topRef}>
-        <div className="notify-bar">
-          {!canNotify ? (
-            <span>🔔 Desktop alerts need HTTPS or localhost here. You&apos;ll still see new jobs pop up on this page.</span>
-          ) : permission === "granted" ? (
-            <span>🔔 Desktop notifications are on: you&apos;ll be alerted when anyone adds a job.</span>
-          ) : permission === "denied" ? (
-            <span>🔕 Notifications are blocked. Allow them in your browser&apos;s site settings to get desktop alerts.</span>
-          ) : (
-            <>
-              <span>🔔 Get a desktop notification whenever someone adds a job.</span>
-              <button type="button" onClick={enable}>
-                Enable notifications
-              </button>
-            </>
-          )}
-        </div>
+        <NotifyBar
+          canNotify={canNotify}
+          permission={permission}
+          pushOn={!!pushEndpoint}
+          pushError={pushError}
+          onEnable={enable}
+          onRetry={connectPush}
+        />
+
+        {newVersion && (
+          <div className="action-error" role="status">
+            <span>✨ The site was updated. Finish and save this job, then reload to get the new version.</span>
+            <button type="button" onClick={() => window.location.reload()}>
+              Reload
+            </button>
+          </div>
+        )}
+
+        {!online && (
+          <div className="action-error" role="status">
+            <span>🔌 Lost connection to the server — reconnecting… Saving won&apos;t work until it&apos;s back.</span>
+          </div>
+        )}
+
+        {actionError && (
+          <div className="action-error" role="alert">
+            <span>⚠️ {actionError}</span>
+            <button type="button" onClick={() => window.location.reload()}>
+              Reload
+            </button>
+          </div>
+        )}
 
         {view.kind === "add" ? (
           <section className="card">
@@ -313,7 +360,7 @@ export default function JobsApp({ jobs }: { jobs: Job[] }) {
                     type="button"
                     className="secondary small"
                     disabled={pending}
-                    onClick={() => startTransition(() => markAllChecked(uncheckedInView.map((j) => j.id)))}
+                    onClick={() => run(async () => void (await api("POST", "/api/jobs/checked", { ids: uncheckedInView.map((j) => j.id) })))}
                   >
                     ✓ Mark all checked
                   </button>
@@ -350,7 +397,7 @@ export default function JobsApp({ jobs }: { jobs: Job[] }) {
                       <button
                         className={job.checked ? "checked-btn on" : "checked-btn"}
                         disabled={pending}
-                        onClick={() => startTransition(() => toggleChecked(job.id, !job.checked))}
+                        onClick={() => run(async () => void (await api("POST", "/api/jobs/checked", { id: job.id, checked: !job.checked })))}
                         title={job.checked ? "Mark as not checked" : "Mark as checked"}
                       >
                         {job.checked ? "✓ Checked" : "Mark checked"}

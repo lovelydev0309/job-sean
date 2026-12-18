@@ -29,6 +29,7 @@ function open(): DatabaseSync {
   const db = new DatabaseSync(DB_PATH);
   db.exec(`
     PRAGMA journal_mode = WAL;
+    PRAGMA busy_timeout = 5000;
     CREATE TABLE IF NOT EXISTS jobs (
       id          INTEGER PRIMARY KEY AUTOINCREMENT,
       job_title   TEXT NOT NULL DEFAULT '',
@@ -52,7 +53,7 @@ function open(): DatabaseSync {
 
 // Reuse one connection across hot reloads in dev.
 const g = globalThis as unknown as { __jobsDb?: DatabaseSync };
-const db = (g.__jobsDb ??= open());
+export const db = (g.__jobsDb ??= open());
 
 type Row = Record<string, unknown>;
 

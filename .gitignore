@@ -5,3 +5,6 @@ next-env.d.ts
 
 # SQLite database (contains client contact info)
 data/
+
+# server logs
+logs/
